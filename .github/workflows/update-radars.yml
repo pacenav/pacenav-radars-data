@@ -1,0 +1,38 @@
+name: Update PaceNav Radars
+
+on:
+  workflow_dispatch:
+  # Cuando añadamos el ETL real, descomentaremos la ejecución diaria:
+  # schedule:
+  #   - cron: "0 4 * * *"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate test manifest
+        run: |
+          mkdir -p out
+          cat <<EOF > out/manifest.json
+          {
+            "status": "ok",
+            "app": "pacenav",
+            "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "countries": {}
+          }
+          EOF
+
+      - name: Upload to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          aws s3 cp out/manifest.json "s3://${R2_BUCKET}/pacenav/radars/manifest.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=300"
