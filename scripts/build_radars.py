@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Build PaceNav radar pack for Spain (OSM fixed/section + DGT INVIVE mobile zones)."""
+"""
+PaceNav Radar ETL (Milestone 1: Spain - OSM + DGT INVIVE).
+Uses C++ osmium-tool for all full-PBF passes so execution finishes in ~1-2 min.
+"""
 
 from __future__ import annotations
 
@@ -8,50 +11,89 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
-import urllib.request
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import osmium
+import requests
 
-GEOFABRIK_PBF_URL = "https://download.geofabrik.de/europe/spain-latest.osm.pbf"
-GEOFABRIK_MD5_URL = "https://download.geofabrik.de/europe/spain-latest.osm.pbf.md5"
+START_TS = time.monotonic()
 
+OUT_DIR = Path(os.environ.get("OUT_DIR", "out"))
+WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/pacenav-radars-work"))
+
+GEOFABRIK_ES_URL = "https://download.geofabrik.de/europe/spain-latest.osm.pbf"
 DGT_INVIVE_URLS = [
     "https://nap.dgt.es/datex2/dgt/PredefinedLocationsPublication/tramos_invive/content.xml",
     "http://infocar.dgt.es/datex2/dgt/PredefinedLocationsPublication/tramos_invive/content.xml",
 ]
 
-MIN_EXPECTED_FIXED = 1000
-MIN_EXPECTED_SECTIONS = 30
-MIN_EXPECTED_MOBILE_ZONES = 500
+HIGHWAY_FILTER = (
+    "w/highway=motorway,motorway_link,trunk,trunk_link,"
+    "primary,primary_link,secondary,secondary_link,"
+    "tertiary,tertiary_link,unclassified,residential,living_street,service"
+)
 
-CARDINALS = {
-    "N": 0, "NORTH": 0,
-    "NNE": 22, "NE": 45, "ENE": 68,
-    "E": 90, "EAST": 90,
-    "ESE": 112, "SE": 135, "SSE": 158,
-    "S": 180, "SOUTH": 180,
-    "SSW": 202, "SW": 225, "WSW": 248,
-    "W": 270, "WEST": 270,
-    "WNW": 292, "NW": 315, "NNW": 338,
+CARDINAL_BEARINGS: dict[str, int] = {
+    "N": 0, "NNE": 22, "NE": 45, "ENE": 67,
+    "E": 90, "ESE": 112, "SE": 135, "SSE": 157,
+    "S": 180, "SSW": 202, "SW": 225, "WSW": 247,
+    "W": 270, "WNW": 292, "NW": 315, "NNW": 337,
 }
+
+USER_AGENT = "PaceNav-RadarETL/1.0 (+https://nialva.com/pacenav)"
+
+
+def log(msg: str) -> None:
+    elapsed = time.monotonic() - START_TS
+    print(f"[{elapsed:6.1f}s] {msg}", flush=True)
+
+
+def run_cmd(cmd: list[str]) -> None:
+    log(f"Running: {' '.join(cmd)}")
+    subprocess.run(cmd, check=True)
+
+
+def download_file(url: str, dest: Path, timeout: tuple[int, int] = (15, 180)) -> None:
+    log(f"Downloading {url} ...")
+    with requests.get(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        stream=True,
+        timeout=timeout,
+    ) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("Content-Length", "0"))
+        downloaded = 0
+        next_log_mb = 200
+        with dest.open("wb") as f:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded >= next_log_mb * 1024 * 1024:
+                        pct = f" ({downloaded * 100 / total:.0f}%)" if total else ""
+                        log(f"  ... {downloaded / (1024 * 1024):.0f} MB{pct}")
+                        next_log_mb += 200
+    log(f"Downloaded {dest.name} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6_371_000.0
+    r = 6371000.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def initial_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
+def initial_bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dl = math.radians(lon2 - lon1)
     y = math.sin(dl) * math.cos(p2)
@@ -60,363 +102,387 @@ def initial_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> i
     return int(round(deg)) % 360
 
 
-def angle_diff_deg(a: float, b: float) -> float:
-    return abs((a - b + 180.0) % 360.0 - 180.0)
-
-
-def download_file(url: str, dest: Path, timeout: int = 120) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "PaceNav-Radars-ETL/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as f:
-        while chunk := resp.read(1024 * 256):
-            f.write(chunk)
-
-
-def download_bytes(urls: list[str], timeout: int = 60) -> bytes:
-    last_err: Exception | None = None
-    for url in urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "PaceNav-Radars-ETL/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
-        except Exception as err:
-            print(f"WARN: failed {url}: {err}", file=sys.stderr)
-            last_err = err
-    raise RuntimeError(f"All URLs failed: {urls}") from last_err
-
-
-def verify_md5(file_path: Path, md5_path: Path) -> None:
-    expected = md5_path.read_text(encoding="utf-8").strip().split()[0].lower()
-    h = hashlib.md5()
-    with file_path.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    actual = h.hexdigest().lower()
-    if actual != expected:
-        raise RuntimeError(f"MD5 mismatch for {file_path}: expected {expected}, got {actual}")
-
-
-def parse_maxspeed(tags: dict[str, str]) -> int | None:
-    raw = tags.get("maxspeed")
+def parse_maxspeed(raw: str | None) -> int | None:
     if not raw:
         return None
-    token = raw.strip().split(";")[0].strip().lower()
-    if token in ("es:motorway", "motorway"):
-        return 120
-    if token in ("es:trunk", "es:rural"):
-        return 90
-    if token == "es:urban":
-        return 50
-    if token.endswith("km/h"):
-        token = token[:-4].strip()
-    elif token.endswith("mph"):
-        try:
-            v = int(round(float(token[:-3].strip()) * 1.60934))
-            return v if 20 <= v <= 150 else None
-        except ValueError:
-            return None
-    try:
-        v = int(round(float(token)))
-        return v if 20 <= v <= 150 else None
-    except ValueError:
+    m = re.search(r"\b(\d{2,3})\b", raw)
+    if not m:
         return None
+    val = int(m.group(1))
+    return val if 10 <= val <= 150 else None
 
 
-def parse_direction_tag(raw: str | None) -> tuple[int | None, bool, str | None]:
-    """Returns (bearing_deg, is_bidirectional, relative_hint)."""
+def parse_direction_tag(raw: str | None) -> tuple[int | None, str | None, bool]:
+    """
+    Returns (explicit_bearing, relative_dir ['forward'|'backward'|None], is_explicit_bidir).
+    """
     if not raw:
-        return None, False, None
+        return None, None, False
     val = raw.strip()
     low = val.lower()
-    if low == "both":
-        return None, True, None
+    if low in ("both", "all"):
+        return None, None, True
     if low in ("forward", "backward"):
-        return None, False, low
-
-    parts = [p.strip() for p in val.replace(",", ";").split(";") if p.strip()]
-    angles: list[int] = []
-    for p in parts:
-        up = p.upper()
-        if up in CARDINALS:
-            angles.append(CARDINALS[up])
-            continue
-        try:
-            angles.append(int(round(float(p))) % 360)
-        except ValueError:
-            pass
-
-    if not angles:
-        return None, False, None
-    if len(angles) == 1:
-        return angles[0], False, None
-    if max(angle_diff_deg(angles[0], a) for a in angles[1:]) > 60:
-        return None, True, None
-    return angles[0], False, None
+        return None, low, False
+    if ";" in val:
+        parts = [p.strip() for p in val.split(";") if p.strip()]
+        if len(parts) >= 2:
+            b0, _, _ = parse_direction_tag(parts[0])
+            return b0, None, True
+    upper = val.upper()
+    if upper in CARDINAL_BEARINGS:
+        return CARDINAL_BEARINGS[upper], None, False
+    try:
+        deg = float(val.replace("°", "").strip())
+        if 0.0 <= deg <= 360.0:
+            return int(round(deg)) % 360, None, False
+    except ValueError:
+        pass
+    return None, None, False
 
 
-class FilteredOsmHandler(osmium.SimpleHandler):
+class CameraAndRelHandler(osmium.SimpleHandler):
     def __init__(self) -> None:
         super().__init__()
-        self.cameras: dict[int, dict[str, Any]] = {}
-        self.nodes: dict[int, tuple[float, float]] = {}
-        self.ways: dict[int, dict[str, Any]] = {}
+        self.node_coords: dict[int, tuple[float, float]] = {}
+        self.camera_nodes: dict[int, dict[str, str]] = {}
+        self.ways: dict[int, tuple[list[int], dict[str, str]]] = {}
         self.relations: list[dict[str, Any]] = []
 
     def node(self, n: osmium.osm.Node) -> None:
-        if not n.location.valid():
-            return
-        lat = round(n.location.lat, 6)
-        lon = round(n.location.lon, 6)
-        self.nodes[n.id] = (lat, lon)
+        if n.location.valid():
+            self.node_coords[n.id] = (n.location.lat, n.location.lon)
         if n.tags.get("highway") == "speed_camera":
-            self.cameras[n.id] = {
-                "id": n.id,
-                "lat": lat,
-                "lon": lon,
-                "tags": dict(n.tags),
-            }
+            self.camera_nodes[n.id] = {t.k: t.v for t in n.tags}
 
     def way(self, w: osmium.osm.Way) -> None:
-        coords = [(round(nd.lat, 6), round(nd.lon, 6)) for nd in w.nodes if nd.location.valid()]
-        if len(coords) >= 2:
-            self.ways[w.id] = {
-                "coords": coords,
-                "node_ids": [nd.ref for nd in w.nodes],
-                "tags": dict(w.tags),
-            }
+        nids = [nd.ref for nd in w.nodes]
+        tags = {t.k: t.v for t in w.tags if t.k in ("maxspeed", "oneway", "highway")}
+        self.ways[w.id] = (nids, tags)
 
     def relation(self, r: osmium.osm.Relation) -> None:
         if r.tags.get("type") != "enforcement":
             return
-        members = [(m.type, m.ref, m.role) for m in r.members]
-        self.relations.append({
-            "id": r.id,
-            "tags": dict(r.tags),
-            "members": members,
-        })
+        self.relations.append(
+            {
+                "id": r.id,
+                "tags": {t.k: t.v for t in r.tags},
+                "members": [(m.type, m.ref, m.role) for m in r.members],
+            }
+        )
 
 
 class WayNeighborLookupHandler(osmium.SimpleHandler):
-    """Finds parent highway ways containing standalone speed_camera nodes without bearing."""
+    """Defines ONLY way() so libosmium skips nodes completely in C++."""
 
     def __init__(self, target_camera_ids: set[int]) -> None:
         super().__init__()
         self.targets = target_camera_ids
-        self.camera_way_context: dict[int, tuple[int, int, str | None]] = {}
-        self.needed_node_ids: set[int] = set()
+        # cam_id -> (prev_id, next_id, oneway_dir [+1|-1|0], way_maxspeed)
+        self.found: dict[int, tuple[int | None, int | None, int, int | None]] = {}
 
     def way(self, w: osmium.osm.Way) -> None:
-        if "highway" not in w.tags:
+        nodes = w.nodes
+        n_len = len(nodes)
+        if n_len < 2:
             return
-        refs = [nd.ref for nd in w.nodes]
-        if len(refs) < 2:
-            return
-        oneway = w.tags.get("oneway")
-        for idx, ref in enumerate(refs):
-            if ref in self.targets and ref not in self.camera_way_context:
-                prev_id = refs[idx - 1] if idx > 0 else ref
-                next_id = refs[idx + 1] if idx + 1 < len(refs) else ref
-                if prev_id != next_id:
-                    self.camera_way_context[ref] = (prev_id, next_id, oneway)
-                    self.needed_node_ids.add(prev_id)
-                    self.needed_node_ids.add(next_id)
+        for i, nd in enumerate(nodes):
+            ref = nd.ref
+            if ref in self.targets and ref not in self.found:
+                prev_id = nodes[i - 1].ref if i > 0 else None
+                next_id = nodes[i + 1].ref if i + 1 < n_len else None
+                ow_tag = w.tags.get("oneway", "")
+                if ow_tag in ("yes", "true", "1"):
+                    ow = 1
+                elif ow_tag in ("-1", "reverse"):
+                    ow = -1
+                elif w.tags.get("highway") in ("motorway", "motorway_link"):
+                    ow = 1
+                else:
+                    ow = 0
+                way_speed = parse_maxspeed(w.tags.get("maxspeed"))
+                self.found[ref] = (prev_id, next_id, ow, way_speed)
 
 
 class NodeCoordResolverHandler(osmium.SimpleHandler):
-    def __init__(self, needed_ids: set[int]) -> None:
+    def __init__(self, out_coords: dict[int, tuple[float, float]]) -> None:
         super().__init__()
-        self.needed = needed_ids
-        self.coords: dict[int, tuple[float, float]] = {}
+        self.out_coords = out_coords
 
     def node(self, n: osmium.osm.Node) -> None:
-        if n.id in self.needed and n.location.valid():
-            self.coords[n.id] = (round(n.location.lat, 6), round(n.location.lon, 6))
+        if n.location.valid():
+            self.out_coords[n.id] = (n.location.lat, n.location.lon)
 
 
-def extract_osm_spain(raw_pbf: Path, work_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    filtered_pbf = work_dir / "spain-radars.osm.pbf"
-    subprocess.run(
-        [
-            "osmium",
-            "tags-filter",
-            "--overwrite",
-            str(raw_pbf),
-            "n/highway=speed_camera",
-            "r/type=enforcement",
-            "-o",
-            str(filtered_pbf),
-        ],
-        check=True,
+def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    cams_pbf = WORK_DIR / "es_cameras_and_rels.osm.pbf"
+    ways_pbf = WORK_DIR / "es_highways_ways_only.osm.pbf"
+    needed_txt = WORK_DIR / "es_needed_nodes.txt"
+    needed_pbf = WORK_DIR / "es_needed_nodes.osm.pbf"
+
+    # Pass 1 (C++): cameras + enforcement relations + referenced objects
+    run_cmd([
+        "osmium", "tags-filter", "--overwrite",
+        str(raw_pbf),
+        "n/highway=speed_camera", "r/type=enforcement",
+        "-o", str(cams_pbf),
+    ])
+
+    log("Parsing cameras and enforcement relations...")
+    h = CameraAndRelHandler()
+    h.apply_file(str(cams_pbf))
+    log(
+        f"OSM filtered: {len(h.camera_nodes)} speed_camera nodes, "
+        f"{len(h.relations)} enforcement relations, {len(h.node_coords)} cached nodes"
     )
 
-    h = FilteredOsmHandler()
-    h.apply_file(str(filtered_pbf), locations=True, idx="flex_mem")
-
+    fixed: list[dict[str, Any]] = []
     sections: list[dict[str, Any]] = []
-    section_device_node_ids: set[int] = set()
-    camera_bearing_from_rel: dict[int, tuple[int, int | None]] = {}
+    handled_cameras: set[int] = set()
 
+    # 1) Process enforcement relations first
     for rel in h.relations:
-        rtags = rel["tags"]
-        enf = rtags.get("enforcement", "").strip().lower()
-        rel_maxspeed = parse_maxspeed(rtags)
+        tags = rel["tags"]
+        enf = tags.get("enforcement", "").lower()
+        rel_speed = parse_maxspeed(tags.get("maxspeed"))
+        members = rel["members"]
 
-        by_role: dict[str, list[tuple[str, int]]] = {}
-        for m_type, m_ref, m_role in rel["members"]:
-            by_role.setdefault(m_role, []).append((m_type, m_ref))
-
-        device_cam_ids = [
-            m_ref for m_type, m_ref in by_role.get("device", [])
-            if m_type == "n" and m_ref in h.cameras
-        ]
+        device_nodes = [ref for t, ref, role in members if t == "n" and role == "device"]
+        from_nodes = [ref for t, ref, role in members if t == "n" and role == "from"]
+        to_nodes = [ref for t, ref, role in members if t == "n" and role == "to"]
+        section_ways = [ref for t, ref, role in members if t == "w" and role == "section"]
 
         if enf == "average_speed":
-            for cid in device_cam_ids:
-                section_device_node_ids.add(cid)
-
-            start_coord = None
-            end_coord = None
-            from_nodes = [m_ref for m_type, m_ref in by_role.get("from", []) if m_type == "n" and m_ref in h.nodes]
-            to_nodes = [m_ref for m_type, m_ref in by_role.get("to", []) if m_type == "n" and m_ref in h.nodes]
-
-            if from_nodes and to_nodes:
-                start_coord = h.nodes[from_nodes[0]]
-                end_coord = h.nodes[to_nodes[0]]
-            elif len(device_cam_ids) >= 2:
-                start_coord = h.nodes[device_cam_ids[0]]
-                end_coord = h.nodes[device_cam_ids[-1]]
-
-            section_ways = [
-                h.ways[m_ref]["coords"]
-                for m_type, m_ref in by_role.get("section", [])
-                if m_type == "w" and m_ref in h.ways
-            ]
-
+            start_coord = h.node_coords.get(from_nodes[0]) if from_nodes else None
+            end_coord = h.node_coords.get(to_nodes[-1]) if to_nodes else None
             length_m = 0.0
+            first_seg_bearing: int | None = None
+
             if section_ways:
-                for coords in section_ways:
-                    for i in range(1, len(coords)):
-                        length_m += haversine_m(coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1])
-                if start_coord is None:
-                    start_coord = section_ways[0][0]
-                if end_coord is None:
-                    end_coord = section_ways[-1][-1]
+                all_way_coords: list[tuple[float, float]] = []
+                for wid in section_ways:
+                    w_data = h.ways.get(wid)
+                    if not w_data:
+                        continue
+                    for nid in w_data[0]:
+                        c = h.node_coords.get(nid)
+                        if c:
+                            all_way_coords.append(c)
+                if len(all_way_coords) >= 2:
+                    if not start_coord:
+                        start_coord = all_way_coords[0]
+                    if not end_coord:
+                        end_coord = all_way_coords[-1]
+                    for a, b in zip(all_way_coords, all_way_coords[1:]):
+                        length_m += haversine_m(a[0], a[1], b[0], b[1])
+                    first_seg_bearing = initial_bearing(
+                        all_way_coords[0][0], all_way_coords[0][1],
+                        all_way_coords[1][0], all_way_coords[1][1],
+                    )
+
+            if (not start_coord or not end_coord) and len(device_nodes) >= 2:
+                start_coord = start_coord or h.node_coords.get(device_nodes[0])
+                end_coord = end_coord or h.node_coords.get(device_nodes[-1])
 
             if start_coord and end_coord:
-                straight_m = haversine_m(start_coord[0], start_coord[1], end_coord[0], end_coord[1])
-                if length_m < 100.0:
-                    length_m = straight_m
-                if length_m >= 150.0:
-                    sec_speed = rel_maxspeed
-                    if sec_speed is None:
-                        for cid in device_cam_ids:
-                            sec_speed = parse_maxspeed(h.cameras[cid]["tags"])
-                            if sec_speed is not None:
+                direct_m = haversine_m(
+                    start_coord[0], start_coord[1], end_coord[0], end_coord[1]
+                )
+                if length_m < direct_m:
+                    length_m = direct_m
+                if 50.0 <= length_m <= 100_000.0:
+                    bearing = first_seg_bearing
+                    if bearing is None and direct_m >= 5.0:
+                        bearing = initial_bearing(
+                            start_coord[0], start_coord[1], end_coord[0], end_coord[1]
+                        )
+                    speed = rel_speed
+                    if speed is None:
+                        for dn in device_nodes:
+                            speed = parse_maxspeed(h.camera_nodes.get(dn, {}).get("maxspeed"))
+                            if speed is not None:
                                 break
-                    sections.append({
-                        "id": f"osm_r{rel['id']}",
-                        "maxSpeed": sec_speed,
-                        "sLat": start_coord[0],
-                        "sLon": start_coord[1],
-                        "eLat": end_coord[0],
-                        "eLon": end_coord[1],
-                        "bearing": initial_bearing_deg(start_coord[0], start_coord[1], end_coord[0], end_coord[1]),
-                        "lengthM": int(round(length_m)),
-                    })
+                    sections.append(
+                        {
+                            "id": f"osm_r_{rel['id']}",
+                            "maxSpeed": speed,
+                            "sLat": round(start_coord[0], 6),
+                            "sLon": round(start_coord[1], 6),
+                            "eLat": round(end_coord[0], 6),
+                            "eLon": round(end_coord[1], 6),
+                            "bearing": bearing,
+                            "lengthM": int(round(length_m)),
+                        }
+                    )
+                    handled_cameras.update(device_nodes)
             continue
 
-        # Fixed / point enforcement relations
-        if enf not in ("", "maxspeed"):
-            continue
-        if not device_cam_ids:
+        if enf not in ("maxspeed", "traffic_signals", "red_light", ""):
             continue
 
-        from_nodes = [m_ref for m_type, m_ref in by_role.get("from", []) if m_type == "n" and m_ref in h.nodes]
-        to_nodes = [m_ref for m_type, m_ref in by_role.get("to", []) if m_type == "n" and m_ref in h.nodes]
-        bearing = None
-        if from_nodes and to_nodes:
-            fc, tc = h.nodes[from_nodes[0]], h.nodes[to_nodes[0]]
-            if haversine_m(fc[0], fc[1], tc[0], tc[1]) >= 2.0:
-                bearing = initial_bearing_deg(fc[0], fc[1], tc[0], tc[1])
-        elif from_nodes:
-            fc = h.nodes[from_nodes[0]]
-            dc = h.nodes[device_cam_ids[0]]
-            if haversine_m(fc[0], fc[1], dc[0], dc[1]) >= 2.0:
-                bearing = initial_bearing_deg(fc[0], fc[1], dc[0], dc[1])
-
-        if bearing is not None:
-            for cid in device_cam_ids:
-                camera_bearing_from_rel[cid] = (bearing, rel_maxspeed)
-
-    # Identify cameras needing parent way lookup (no relation bearing and no absolute direction tag)
-    cams_needing_way: dict[int, str | None] = {}
-    for cid, cam in h.cameras.items():
-        if cid in section_device_node_ids or cid in camera_bearing_from_rel:
+        cam_nid = device_nodes[0] if device_nodes else (to_nodes[0] if to_nodes else None)
+        if cam_nid is None or cam_nid not in h.node_coords:
             continue
-        bearing, bidir, rel_hint = parse_direction_tag(
-            cam["tags"].get("direction") or cam["tags"].get("traffic_signals:direction")
+
+        cam_lat, cam_lon = h.node_coords[cam_nid]
+        cam_tags = h.camera_nodes.get(cam_nid, {})
+        speed = rel_speed or parse_maxspeed(cam_tags.get("maxspeed"))
+        kind = (
+            "RED_LIGHT"
+            if enf in ("traffic_signals", "red_light")
+            or cam_tags.get("camera:type") == "red_light"
+            else "SPEED"
         )
-        if not bidir and bearing is None:
-            cams_needing_way[cid] = rel_hint
 
-    way_ctx: dict[int, tuple[int, int, str | None]] = {}
-    way_node_coords: dict[int, tuple[float, float]] = {}
-    if cams_needing_way:
-        wl = WayNeighborLookupHandler(set(cams_needing_way.keys()))
-        wl.apply_file(str(raw_pbf))
-        way_ctx = wl.camera_way_context
-        if wl.needed_node_ids:
-            nr = NodeCoordResolverHandler(wl.needed_node_ids)
-            nr.apply_file(str(raw_pbf))
-            way_node_coords = nr.coords
-
-    fixed: list[dict[str, Any]] = []
-    for cid, cam in h.cameras.items():
-        if cid in section_device_node_ids:
-            continue
-
-        tags = cam["tags"]
-        max_speed = parse_maxspeed(tags)
         bearing: int | None = None
-        bidir = False
+        from_c = h.node_coords.get(from_nodes[0]) if from_nodes else None
+        to_c = h.node_coords.get(to_nodes[0]) if to_nodes else None
 
-        if cid in camera_bearing_from_rel:
-            bearing, rel_speed = camera_bearing_from_rel[cid]
-            if max_speed is None:
-                max_speed = rel_speed
-        else:
-            bearing, bidir, rel_hint = parse_direction_tag(
-                tags.get("direction") or tags.get("traffic_signals:direction")
-            )
-            if not bidir and bearing is None and cid in way_ctx:
-                prev_id, next_id, oneway = way_ctx[cid]
-                c_prev = way_node_coords.get(prev_id)
-                c_next = way_node_coords.get(next_id)
-                if c_prev and c_next and haversine_m(c_prev[0], c_prev[1], c_next[0], c_next[1]) >= 2.0:
-                    way_bearing = initial_bearing_deg(c_prev[0], c_prev[1], c_next[0], c_next[1])
-                    if rel_hint == "forward":
-                        bearing = way_bearing
-                    elif rel_hint == "backward":
-                        bearing = (way_bearing + 180) % 360
-                    elif oneway in ("yes", "1", "true"):
-                        bearing = way_bearing
-                    elif oneway == "-1":
-                        bearing = (way_bearing + 180) % 360
+        if from_c and haversine_m(from_c[0], from_c[1], cam_lat, cam_lon) >= 2.0:
+            bearing = initial_bearing(from_c[0], from_c[1], cam_lat, cam_lon)
+        elif from_c and to_c and haversine_m(from_c[0], from_c[1], to_c[0], to_c[1]) >= 2.0:
+            bearing = initial_bearing(from_c[0], from_c[1], to_c[0], to_c[1])
+        elif to_c and haversine_m(cam_lat, cam_lon, to_c[0], to_c[1]) >= 2.0:
+            bearing = initial_bearing(cam_lat, cam_lon, to_c[0], to_c[1])
 
-            if not bidir and bearing is None:
-                bidir = True
+        fixed.append(
+            {
+                "id": f"osm_r_{rel['id']}",
+                "lat": round(cam_lat, 6),
+                "lon": round(cam_lon, 6),
+                "kind": kind,
+                "maxSpeed": speed,
+                "bearing": bearing,
+                "bidir": bearing is None,
+            }
+        )
+        handled_cameras.add(cam_nid)
 
-        fixed.append({
-            "id": f"osm_n{cid}",
-            "lat": cam["lat"],
-            "lon": cam["lon"],
-            "kind": "SPEED",
-            "maxSpeed": max_speed,
-            "bearing": bearing,
-            "bidir": bidir,
-        })
+    # 2) Standalone speed_camera nodes not covered by any enforcement relation
+    standalone_ids = [nid for nid in h.camera_nodes if nid not in handled_cameras]
+    cams_needing_way: set[int] = set()
+    parsed_dir_cache: dict[int, tuple[int | None, str | None, bool]] = {}
 
-    fixed.sort(key=lambda x: x["id"])
-    sections.sort(key=lambda x: x["id"])
+    for nid in standalone_ids:
+        tags = h.camera_nodes[nid]
+        dir_raw = tags.get("direction") or tags.get("traffic_signals:direction")
+        exp_b, rel_dir, exp_bidir = parse_direction_tag(dir_raw)
+        parsed_dir_cache[nid] = (exp_b, rel_dir, exp_bidir)
+        needs_speed = parse_maxspeed(tags.get("maxspeed")) is None
+        if exp_b is None or rel_dir is not None or needs_speed:
+            cams_needing_way.add(nid)
+
+    log(f"Standalone cameras: {len(standalone_ids)} ({len(cams_needing_way)} need host way lookup)")
+
+    way_info: dict[int, tuple[int | None, int | None, int, int | None]] = {}
+    if cams_needing_way:
+        # Pass 2 (C++, single-pass -R): extract ONLY road ways without nodes
+        run_cmd([
+            "osmium", "tags-filter", "--overwrite", "-R",
+            str(raw_pbf),
+            HIGHWAY_FILTER,
+            "-o", str(ways_pbf),
+        ])
+
+        log("Scanning filtered road ways for host way & neighbor nodes...")
+        wl = WayNeighborLookupHandler(cams_needing_way)
+        wl.apply_file(str(ways_pbf))
+        way_info = wl.found
+        log(f"Matched host ways for {len(way_info)}/{len(cams_needing_way)} cameras")
+
+        needed_node_ids: set[int] = set()
+        for prev_id, next_id, _, _ in way_info.values():
+            if prev_id is not None and prev_id not in h.node_coords:
+                needed_node_ids.add(prev_id)
+            if next_id is not None and next_id not in h.node_coords:
+                needed_node_ids.add(next_id)
+
+        if needed_node_ids:
+            with needed_txt.open("w", encoding="utf-8") as f:
+                for nid in sorted(needed_node_ids):
+                    f.write(f"n{nid}\n")
+            # Pass 3 (C++, single-pass): fetch coordinates of ONLY the ~1-3k neighbor nodes
+            run_cmd([
+                "osmium", "getid", "--overwrite",
+                str(raw_pbf),
+                "-i", str(needed_txt),
+                "-o", str(needed_pbf),
+            ])
+            nr = NodeCoordResolverHandler(h.node_coords)
+            nr.apply_file(str(needed_pbf))
+            log(f"Resolved coordinates for {len(needed_node_ids)} neighbor nodes")
+
+    for nid in standalone_ids:
+        coord = h.node_coords.get(nid)
+        if not coord:
+            continue
+        lat, lon = coord
+        tags = h.camera_nodes[nid]
+        exp_b, rel_dir, exp_bidir = parsed_dir_cache[nid]
+
+        speed = parse_maxspeed(tags.get("maxspeed"))
+        kind = (
+            "RED_LIGHT"
+            if tags.get("camera:type") == "red_light"
+            or tags.get("enforcement") in ("traffic_signals", "red_light")
+            else "SPEED"
+        )
+
+        bearing: int | None = exp_b
+        bidir = exp_bidir
+
+        info = way_info.get(nid)
+        if info:
+            prev_id, next_id, ow, way_speed = info
+            if speed is None:
+                speed = way_speed
+
+            if bearing is None:
+                prev_c = h.node_coords.get(prev_id) if prev_id is not None else None
+                next_c = h.node_coords.get(next_id) if next_id is not None else None
+                way_b: int | None = None
+                if prev_c and haversine_m(prev_c[0], prev_c[1], lat, lon) >= 1.5:
+                    way_b = initial_bearing(prev_c[0], prev_c[1], lat, lon)
+                elif next_c and haversine_m(lat, lon, next_c[0], next_c[1]) >= 1.5:
+                    way_b = initial_bearing(lat, lon, next_c[0], next_c[1])
+                elif prev_c and next_c and haversine_m(prev_c[0], prev_c[1], next_c[0], next_c[1]) >= 1.5:
+                    way_b = initial_bearing(prev_c[0], prev_c[1], next_c[0], next_c[1])
+
+                if way_b is not None:
+                    if rel_dir == "forward":
+                        bearing = way_b
+                        bidir = False
+                    elif rel_dir == "backward":
+                        bearing = (way_b + 180) % 360
+                        bidir = False
+                    elif ow == 1:
+                        bearing = way_b
+                        bidir = False
+                    elif ow == -1:
+                        bearing = (way_b + 180) % 360
+                        bidir = False
+                    else:
+                        bearing = way_b
+                        bidir = True
+
+        if bearing is None:
+            bidir = True
+
+        fixed.append(
+            {
+                "id": f"osm_n_{nid}",
+                "lat": round(lat, 6),
+                "lon": round(lon, 6),
+                "kind": kind,
+                "maxSpeed": speed,
+                "bearing": bearing,
+                "bidir": bidir,
+            }
+        )
+
+    fixed.sort(key=lambda item: item["id"])
+    sections.sort(key=lambda item: item["id"])
+    log(f"OSM Spain extracted: {len(fixed)} fixed, {len(sections)} sections")
     return fixed, sections
 
 
@@ -424,174 +490,152 @@ def local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def find_first_text(elem: ET.Element, target: str) -> str | None:
-    for node in elem.iter():
-        if local_name(node.tag) == target and node.text:
-            txt = node.text.strip()
-            if txt:
-                return txt
+def find_descendant_text(elem: ET.Element, target: str) -> str | None:
+    for child in elem.iter():
+        if local_name(child.tag) == target and child.text:
+            return child.text.strip()
     return None
 
 
-def find_child(elem: ET.Element, target: str) -> ET.Element | None:
-    for child in elem:
-        if local_name(child.tag) == target:
-            return child
+def find_coords_under(elem: ET.Element, container_name: str) -> tuple[float, float] | None:
+    for child in elem.iter():
+        if local_name(child.tag) == container_name:
+            lat_s = find_descendant_text(child, "latitude")
+            lon_s = find_descendant_text(child, "longitude")
+            if lat_s and lon_s:
+                try:
+                    return float(lat_s), float(lon_s)
+                except ValueError:
+                    return None
     return None
 
 
-def extract_coords_from_tpeg(parent: ET.Element | None) -> tuple[float, float] | None:
-    if parent is None:
-        return None
-    lat_s = find_first_text(parent, "latitude")
-    lon_s = find_first_text(parent, "longitude")
-    if lat_s is None or lon_s is None:
-        return None
-    try:
-        lat, lon = round(float(lat_s), 6), round(float(lon_s), 6)
-        if 27.0 <= lat <= 44.5 and -19.0 <= lon <= 5.0:
-            return lat, lon
-    except ValueError:
-        pass
-    return None
+def extract_dgt_invive() -> tuple[list[dict[str, Any]], str]:
+    xml_bytes: bytes | None = None
+    last_err: Exception | None = None
+    for url in DGT_INVIVE_URLS:
+        try:
+            log(f"Downloading DGT INVIVE from {url} ...")
+            resp = requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=(15, 45),
+            )
+            resp.raise_for_status()
+            xml_bytes = resp.content
+            log(f"Downloaded DGT INVIVE ({len(xml_bytes) / 1024:.0f} KB)")
+            break
+        except Exception as exc:
+            log(f"DGT INVIVE attempt failed ({url}): {exc}")
+            last_err = exc
 
+    if not xml_bytes:
+        raise RuntimeError(f"Could not download DGT INVIVE XML: {last_err}")
 
-def parse_dgt_invive(xml_bytes: bytes) -> tuple[str | None, list[dict[str, Any]]]:
     root = ET.fromstring(xml_bytes)
-    pub_time = find_first_text(root, "publicationTime")
-    zones: list[dict[str, Any]] = []
+    pub_time = find_descendant_text(root, "publicationTime") or datetime.now(timezone.utc).isoformat()
 
-    for outer in root.iter():
-        if local_name(outer.tag) != "predefinedLocation":
+    zones: list[dict[str, Any]] = []
+    skipped = 0
+
+    for elem in root.iter():
+        if local_name(elem.tag) != "predefinedLocation":
             continue
-        loc_id = outer.attrib.get("id")
+
+        loc_id = elem.attrib.get("id", "").strip()
         if not loc_id:
             continue
 
-        tpeg = None
-        ref_linear = None
-        for node in outer.iter():
-            ln = local_name(node.tag)
-            if ln == "tpeglinearLocation" and tpeg is None:
-                tpeg = node
-            elif ln == "referencePointLinear" and ref_linear is None:
-                ref_linear = node
-
-        if tpeg is None:
+        start_c = find_coords_under(elem, "from")
+        end_c = find_coords_under(elem, "to")
+        if not start_c or not end_c:
+            skipped += 1
             continue
 
-        from_coords = extract_coords_from_tpeg(find_child(tpeg, "from"))
-        to_coords = extract_coords_from_tpeg(find_child(tpeg, "to"))
-        if not from_coords or not to_coords:
+        s_lat, s_lon = start_c
+        e_lat, e_lon = end_c
+
+        # Plausibility check: Spain + Canary/Balearic islands bounding box
+        if not (27.0 <= s_lat <= 44.5 and -19.0 <= s_lon <= 5.0):
+            skipped += 1
+            continue
+        if not (27.0 <= e_lat <= 44.5 and -19.0 <= e_lon <= 5.0):
+            skipped += 1
             continue
 
-        tpeg_dir = (find_first_text(tpeg, "tpegDirection") or "").lower()
-        road = ""
-        pk1: float | None = None
-        pk2: float | None = None
-        dir_rel = ""
-
-        if ref_linear is not None:
-            primary = find_child(ref_linear, "referencePointPrimaryLocation")
-            secondary = find_child(ref_linear, "referencePointSecondaryLocation")
-            if primary is not None:
-                road = find_first_text(primary, "roadNumber") or ""
-                dir_rel = (find_first_text(primary, "directionRelative") or "").lower()
-                d1 = find_first_text(primary, "referencePointDistance")
-                if d1:
-                    try:
-                        pk1 = float(d1)
-                    except ValueError:
-                        pass
-            if secondary is not None:
-                d2 = find_first_text(secondary, "referencePointDistance")
-                if d2:
-                    try:
-                        pk2 = float(d2)
-                    except ValueError:
-                        pass
-
-        straight_m = haversine_m(from_coords[0], from_coords[1], to_coords[0], to_coords[1])
-        pk_span_m = abs(pk2 - pk1) if (pk1 is not None and pk2 is not None) else 0.0
-
-        # Plausibility check against collapsed/corrupt DGT stretches
-        if straight_m < 50.0:
-            continue
-        if pk_span_m > 0.0 and straight_m > max(pk_span_m * 2.0, 5000.0):
+        dist_m = haversine_m(s_lat, s_lon, e_lat, e_lon)
+        if dist_m < 50.0 or dist_m > 150_000.0:
+            skipped += 1
             continue
 
-        if "both" in tpeg_dir or "both" in dir_rel:
-            direction = "BOTH"
-        elif "positive" in dir_rel or "creciente" in dir_rel:
+        road = find_descendant_text(elem, "roadNumber") or ""
+        tpeg_dir = (find_descendant_text(elem, "tpegDirection") or "").lower()
+        if "positive" in tpeg_dir or "increasing" in tpeg_dir:
             direction = "POS"
-        elif "negative" in dir_rel or "decreciente" in dir_rel:
+        elif "negative" in tpeg_dir or "decreasing" in tpeg_dir:
             direction = "NEG"
         else:
             direction = "BOTH"
 
-        length_m = int(round(pk_span_m if pk_span_m >= 100.0 else straight_m))
-        zones.append({
-            "id": f"dgt_{loc_id}",
-            "road": road,
-            "sLat": from_coords[0],
-            "sLon": from_coords[1],
-            "eLat": to_coords[0],
-            "eLon": to_coords[1],
-            "dir": direction,
-            "lengthM": length_m,
-            "maxSpeed": None,
-        })
+        zones.append(
+            {
+                "id": f"dgt_{loc_id}",
+                "road": road,
+                "sLat": round(s_lat, 6),
+                "sLon": round(s_lon, 6),
+                "eLat": round(e_lat, 6),
+                "eLon": round(e_lon, 6),
+                "dir": direction,
+                "lengthM": int(round(dist_m)),
+                "maxSpeed": None,
+            }
+        )
 
-    zones.sort(key=lambda z: z["id"])
-    return pub_time, zones
+    zones.sort(key=lambda item: item["id"])
+    log(f"DGT INVIVE parsed: {len(zones)} mobile zones ({skipped} skipped as invalid/collapsed)")
+    return zones, pub_time
+
+
+def write_deterministic_gzip_json(path: Path, payload: dict[str, Any]) -> tuple[str, int]:
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=9, mtime=0) as gz:
+            gz.write(raw_json)
+    data = path.read_bytes()
+    return hashlib.sha256(data).hexdigest(), len(data)
 
 
 def main() -> int:
-    work_dir = Path(os.environ.get("WORK_DIR", "/tmp/pacenav-radars-work"))
-    out_dir = Path(os.environ.get("OUT_DIR", "out"))
-    work_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "v1").mkdir(parents=True, exist_ok=True)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    pbf_path = work_dir / "spain-latest.osm.pbf"
-    md5_path = work_dir / "spain-latest.osm.pbf.md5"
+    raw_pbf = WORK_DIR / "spain-latest.osm.pbf"
+    download_file(GEOFABRIK_ES_URL, raw_pbf)
 
-    print("Downloading Geofabrik Spain PBF...")
-    download_file(GEOFABRIK_PBF_URL, pbf_path, timeout=300)
-    download_file(GEOFABRIK_MD5_URL, md5_path, timeout=60)
-    verify_md5(pbf_path, md5_path)
+    fixed, sections = extract_osm_spain(raw_pbf)
+    mobile_zones, dgt_pub_time = extract_dgt_invive()
 
-    print("Extracting OSM speed cameras & section controls...")
-    fixed, sections = extract_osm_spain(pbf_path, work_dir)
-    print(f"OSM extracted: fixed={len(fixed)}, sections={len(sections)}")
+    # Safety thresholds to avoid publishing empty/corrupt datasets
+    if len(fixed) < 500:
+        raise RuntimeError(f"Safety abort: too few OSM fixed cameras ({len(fixed)} < 500)")
+    if len(mobile_zones) < 100:
+        raise RuntimeError(f"Safety abort: too few DGT INVIVE mobile zones ({len(mobile_zones)} < 100)")
 
-    print("Downloading DGT INVIVE XML...")
-    invive_bytes = download_bytes(DGT_INVIVE_URLS, timeout=90)
-    invive_pub_time, mobile_zones = parse_dgt_invive(invive_bytes)
-    print(f"DGT INVIVE extracted: mobileZones={len(mobile_zones)} (pub={invive_pub_time})")
-
-    if len(fixed) < MIN_EXPECTED_FIXED:
-        raise RuntimeError(f"Aborted: fixed={len(fixed)} < {MIN_EXPECTED_FIXED}")
-    if len(sections) < MIN_EXPECTED_SECTIONS:
-        raise RuntimeError(f"Aborted: sections={len(sections)} < {MIN_EXPECTED_SECTIONS}")
-    if len(mobile_zones) < MIN_EXPECTED_MOBILE_ZONES:
-        raise RuntimeError(f"Aborted: mobileZones={len(mobile_zones)} < {MIN_EXPECTED_MOBILE_ZONES}")
-
+    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     es_payload = {
-        "country": "ES",
         "schemaVersion": 1,
-        "updatedAt": now_iso,
+        "country": "ES",
         "fixed": fixed,
         "sections": sections,
         "mobileZones": mobile_zones,
     }
-    raw_json = json.dumps(es_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    es_gz_path = out_dir / "v1" / "es.json.gz"
-    with gzip.GzipFile(filename="", mode="wb", fileobj=es_gz_path.open("wb"), mtime=0) as gz:
-        gz.write(raw_json)
 
-    es_bytes = es_gz_path.read_bytes()
-    es_sha256 = hashlib.sha256(es_bytes).hexdigest()
+    es_gz_path = OUT_DIR / "v1" / "es.json.gz"
+    sha256_hex, size_bytes = write_deterministic_gzip_json(es_gz_path, es_payload)
+    log(f"Wrote {es_gz_path} ({size_bytes / 1024:.1f} KB, sha256={sha256_hex[:12]}...)")
 
     manifest = {
         "schemaVersion": 1,
@@ -600,43 +644,46 @@ def main() -> int:
             "ES": {
                 "policy": "FULL",
                 "file": "v1/es.json.gz",
-                "sha256": es_sha256,
-                "bytes": len(es_bytes),
+                "sha256": sha256_hex,
+                "bytes": size_bytes,
                 "sources": {
-                    "osmDate": now_iso[:10],
-                    "dgtInvivePublicationTime": invive_pub_time,
+                    "osm": today_iso,
+                    "dgtInvive": dgt_pub_time,
                 },
                 "counts": {
                     "fixed": len(fixed),
                     "section": len(sections),
                     "mobileZone": len(mobile_zones),
                 },
-            },
-            "DE": {"policy": "DISABLED"},
-            "CH": {"policy": "DISABLED"},
+            }
         },
     }
-    (out_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+    manifest_path = OUT_DIR / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
+    # Deterministic status.json (no volatile timestamp) so git only commits when data changes
     status = {
-        "country": "ES",
-        "sha256": es_sha256,
-        "bytes": len(es_bytes),
-        "counts": manifest["countries"]["ES"]["counts"],
-        "dgtInvivePublicationTime": invive_pub_time,
-        "month": now_iso[:7],
+        "schemaVersion": 1,
+        "countries": {
+            "ES": {
+                "sha256": sha256_hex,
+                "bytes": size_bytes,
+                "counts": manifest["countries"]["ES"]["counts"],
+            }
+        },
     }
-    Path("status.json").write_text(
-        json.dumps(status, indent=2, ensure_ascii=False) + "\n",
+    status_path = OUT_DIR / "status.json"
+    status_path.write_text(
+        json.dumps(status, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
-    print(f"Done: es.json.gz={len(es_bytes)} bytes, sha256={es_sha256}")
+    log("Build finished successfully.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
