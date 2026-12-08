@@ -2,7 +2,7 @@ name: Update PaceNav Radars
 
 on:
   schedule:
-    - cron: "0 4 * * *" # 04:00 UTC todos los días
+    - cron: "0 4 * * 1" # Weekly: Mondays at 04:00 UTC (ES)
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -22,13 +22,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python dependencies
-        run: pip install --no-cache-dir requests
+      - name: Install osmium-tool and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool
+          pip install --no-cache-dir osmium requests
 
       - name: Build radar datasets
         env:
           PYTHONUNBUFFERED: "1"
           OUT_DIR: out
+          WORK_DIR: /tmp/pacenav-radars-work
         run: python -u scripts/build_radars.py
 
       - name: Upload datasets to Cloudflare R2
