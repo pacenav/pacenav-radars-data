@@ -561,7 +561,7 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
                         "lengthM": int(round(length_m)),
                     }
                     if len(stitched_coords) >= 2 and length_m <= max(direct_m * 3.0 + 1500.0, direct_m + 3000.0):
-                        simplified = simplify_douglas_peucker(stitched_coords, tolerance_m=5.0)
+                        simplified = simplify_douglas_peucker(stitched_coords, tolerance_m=1.5)
                         if len(simplified) >= 2:
                             sec_item["poly"] = encode_polyline5(simplified)
                     sections.append(sec_item)
@@ -1144,7 +1144,7 @@ def enrich_with_road_polylines(
         )
         if coords is not None:
             path_m = polyline_length_m(coords)
-            simplified = simplify_douglas_peucker(coords, tolerance_m=5.0)
+            simplified = simplify_douglas_peucker(coords, tolerance_m=1.5)
             if len(simplified) >= 2:
                 s["poly"] = encode_polyline5(simplified)
                 s["lengthM"] = int(round(path_m))
