@@ -1,16 +1,18 @@
 name: Update PaceNav Radars
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "0 4 * * *" # 04:00 UTC todos los días
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  publish:
+  build-and-publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,45 +22,44 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install osmium-tool and pyosmium
+      - name: Install osmium-tool and Python dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y osmium-tool
-          pip install --no-cache-dir osmium
+          pip install --no-cache-dir osmium requests
 
       - name: Build radar datasets
         env:
+          PYTHONUNBUFFERED: "1"
           OUT_DIR: out
           WORK_DIR: /tmp/pacenav-radars-work
-        run: python scripts/build_radars.py
+        run: python -u scripts/build_radars.py
 
-      - name: Upload Spain pack to Cloudflare R2
+      - name: Upload datasets to Cloudflare R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
-          aws s3 cp out/v1/es.json.gz "s3://${R2_BUCKET}/pacenav/radars/v1/es.json.gz" \
-            --endpoint-url "${R2_ENDPOINT}" \
-            --content-type "application/json" \
-            --content-encoding "gzip" \
-            --cache-control "public, max-age=3600"
+          aws s3 cp out/v1/es.json.gz "s3://${{ secrets.R2_BUCKET }}/pacenav/radars/v1/es.json.gz" \
+            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
+            --content-type "application/gzip" \
+            --cache-control "public, max-age=86400"
 
-          aws s3 cp out/manifest.json "s3://${R2_BUCKET}/pacenav/radars/manifest.json" \
-            --endpoint-url "${R2_ENDPOINT}" \
+          aws s3 cp out/manifest.json "s3://${{ secrets.R2_BUCKET }}/pacenav/radars/manifest.json" \
+            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
             --content-type "application/json" \
             --cache-control "public, max-age=300"
 
-      - name: Keep cron alive via status.json
+      - name: Update status.json if data changed
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet status.json 2>/dev/null || [ -z "$(git ls-files status.json)" ]; then
+          cp out/status.json status.json
+          if [ -n "$(git status --porcelain status.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add status.json
-            git commit -m "chore: update radar status snapshot"
+            git commit -m "chore(radars): update dataset hashes"
             git push
+          else
+            echo "No changes in radar dataset hashes."
           fi
