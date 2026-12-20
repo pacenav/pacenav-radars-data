@@ -35,21 +35,27 @@ jobs:
           WORK_DIR: /tmp/pacenav-radars-work
         run: python -u scripts/build_radars.py
 
-      - name: Upload datasets to Cloudflare R2
+      - name: Upload datasets to IONOS VPS
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
         run: |
-          aws s3 cp out/v1/es.json.gz "s3://${{ secrets.R2_BUCKET }}/pacenav/radars/v1/es.json.gz" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
-            --content-type "application/gzip" \
-            --cache-control "public, max-age=86400"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
 
-          aws s3 cp out/manifest.json "s3://${{ secrets.R2_BUCKET }}/pacenav/radars/manifest.json" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
-            --content-type "application/json" \
-            --cache-control "public, max-age=300"
+          # 1. Subir primero los packs de países (reemplazo atómico)
+          rsync -az --delay-updates \
+            out/v1/ \
+            "${VPS_USER}@${VPS_HOST}:/var/www/data.nialva.com/pacenav/radars/v1/"
+
+          # 2. Subir manifest.json al final para que el SHA-256 ya exista en disco
+          rsync -az --delay-updates \
+            out/manifest.json \
+            "${VPS_USER}@${VPS_HOST}:/var/www/data.nialva.com/pacenav/radars/manifest.json"
 
       - name: Update status.json if data changed
         run: |
