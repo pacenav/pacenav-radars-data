@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "countries": {
     "ES": {
-      "sha256": "b846f12016c189c522f9c5a7144fca82c22260c4a9f18fd91e3d63420c5e3224",
-      "bytes": 391139,
+      "sha256": "5d98e3a4eeeae866476e49c8409974d8cf84c475498af205a1c2fbd19664127f",
+      "bytes": 396701,
       "counts": {
-        "fixed": 2475,
+        "fixed": 2477,
         "section": 317,
         "mobileZone": 1323
       }
