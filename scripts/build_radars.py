@@ -207,6 +207,46 @@ def extract_road_codes(raw: str | None) -> frozenset[str]:
     return frozenset(codes)
 
 
+def normalize_way_ref(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    parts: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[;,/]+", raw):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        key = cleaned.upper().replace(" ", "")
+        if key not in seen:
+            seen.add(key)
+            parts.append(cleaned)
+    return ";".join(parts) if parts else None
+
+
+def extract_section_road(
+    section_ways: list[int],
+    ways: dict[int, tuple[list[int], dict[str, str]]],
+) -> str | None:
+    counts: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    for wid in section_ways:
+        w_data = ways.get(wid)
+        if not w_data:
+            continue
+        _, w_tags = w_data
+        ref = normalize_way_ref(w_tags.get("ref"))
+        if not ref:
+            continue
+        for token in ref.split(";"):
+            key = token.upper().replace(" ", "")
+            counts[key] = counts.get(key, 0) + 1
+            labels.setdefault(key, token)
+    if not counts:
+        return None
+    ordered = sorted(counts.keys(), key=lambda k: (-counts[k], k))
+    return ";".join(labels[k] for k in ordered)
+
+
 def way_oneway_dir(tags: dict[str, str] | osmium.osm.TagList) -> int:
     ow_tag = tags.get("oneway", "")
     if ow_tag in ("yes", "true", "1"):
@@ -295,29 +335,45 @@ class WayNeighborLookupHandler(osmium.SimpleHandler):
     def __init__(self, target_camera_ids: set[int]) -> None:
         super().__init__()
         self.targets = target_camera_ids
-        self.found: dict[int, tuple[int | None, int | None, int, int | None]] = {}
+        # nid -> (prev_id, next_id, oneway_dir, way_speed, way_ref)
+        self.found: dict[int, tuple[int | None, int | None, int, int | None, str | None]] = {}
 
     def way(self, w: osmium.osm.Way) -> None:
         nodes = w.nodes
         n_len = len(nodes)
         if n_len < 2:
             return
+        ow_tag = w.tags.get("oneway", "")
+        if ow_tag in ("yes", "true", "1"):
+            ow = 1
+        elif ow_tag in ("-1", "reverse"):
+            ow = -1
+        elif w.tags.get("highway") in ("motorway", "motorway_link"):
+            ow = 1
+        else:
+            ow = 0
+        way_speed = parse_maxspeed(w.tags.get("maxspeed"))
+        way_ref = normalize_way_ref(w.tags.get("ref"))
+
         for i, nd in enumerate(nodes):
             ref = nd.ref
-            if ref in self.targets and ref not in self.found:
-                prev_id = nodes[i - 1].ref if i > 0 else None
-                next_id = nodes[i + 1].ref if i + 1 < n_len else None
-                ow_tag = w.tags.get("oneway", "")
-                if ow_tag in ("yes", "true", "1"):
-                    ow = 1
-                elif ow_tag in ("-1", "reverse"):
-                    ow = -1
-                elif w.tags.get("highway") in ("motorway", "motorway_link"):
-                    ow = 1
-                else:
-                    ow = 0
-                way_speed = parse_maxspeed(w.tags.get("maxspeed"))
-                self.found[ref] = (prev_id, next_id, ow, way_speed)
+            if ref not in self.targets:
+                continue
+            prev_id = nodes[i - 1].ref if i > 0 else None
+            next_id = nodes[i + 1].ref if i + 1 < n_len else None
+            existing = self.found.get(ref)
+            if existing is None:
+                self.found[ref] = (prev_id, next_id, ow, way_speed, way_ref)
+            else:
+                ex_prev, ex_next, ex_ow, ex_speed, ex_ref = existing
+                if (ex_ref is None and way_ref is not None) or (ex_speed is None and way_speed is not None):
+                    self.found[ref] = (
+                        ex_prev,
+                        ex_next,
+                        ex_ow,
+                        ex_speed if ex_speed is not None else way_speed,
+                        ex_ref if ex_ref is not None else way_ref,
+                    )
 
 
 class NodeCoordResolverHandler(osmium.SimpleHandler):
@@ -489,6 +545,7 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
     fixed: list[dict[str, Any]] = []
     sections: list[dict[str, Any]] = []
     handled_cameras: set[int] = set()
+    rel_fixed_lookup_nodes: list[tuple[dict[str, Any], list[int]]] = []
 
     # 1) Process enforcement relations first
     for rel in h.relations:
@@ -560,6 +617,9 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
                         "bearing": bearing,
                         "lengthM": int(round(length_m)),
                     }
+                    sec_road = extract_section_road(section_ways, h.ways)
+                    if sec_road:
+                        sec_item["road"] = sec_road
                     if len(stitched_coords) >= 2 and length_m <= max(direct_m * 3.0 + 1500.0, direct_m + 3000.0):
                         simplified = simplify_douglas_peucker(stitched_coords, tolerance_m=1.5)
                         if len(simplified) >= 2:
@@ -596,22 +656,32 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
         elif to_c and haversine_m(cam_lat, cam_lon, to_c[0], to_c[1]) >= 2.0:
             bearing = initial_bearing(cam_lat, cam_lon, to_c[0], to_c[1])
 
-        fixed.append(
-            {
-                "id": f"osm_r_{rel['id']}",
-                "lat": round(cam_lat, 6),
-                "lon": round(cam_lon, 6),
-                "kind": kind,
-                "maxSpeed": speed,
-                "bearing": bearing,
-                "bidir": bearing is None,
-            }
-        )
+        rel_road = normalize_way_ref(tags.get("ref")) or normalize_way_ref(cam_tags.get("ref"))
+        fixed_item: dict[str, Any] = {
+            "id": f"osm_r_{rel['id']}",
+            "lat": round(cam_lat, 6),
+            "lon": round(cam_lon, 6),
+            "kind": kind,
+            "maxSpeed": speed,
+            "bearing": bearing,
+            "bidir": bearing is None,
+        }
+        if rel_road:
+            fixed_item["road"] = rel_road
+        else:
+            lookup_candidates = [nid for nid in (from_nodes[:1] + [cam_nid] + to_nodes[:1]) if nid is not None]
+            if lookup_candidates:
+                rel_fixed_lookup_nodes.append((fixed_item, lookup_candidates))
+
+        fixed.append(fixed_item)
         handled_cameras.add(cam_nid)
 
     # 2) Standalone speed_camera nodes not covered by any enforcement relation
     standalone_ids = [nid for nid in h.camera_nodes if nid not in handled_cameras]
-    cams_needing_way: set[int] = set()
+    cams_needing_neighbor_coords: set[int] = set()
+    cams_needing_way: set[int] = set(standalone_ids)
+    for _, nids in rel_fixed_lookup_nodes:
+        cams_needing_way.update(nids)
     parsed_dir_cache: dict[int, tuple[int | None, str | None, bool]] = {}
 
     for nid in standalone_ids:
@@ -621,11 +691,15 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
         parsed_dir_cache[nid] = (exp_b, rel_dir, exp_bidir)
         needs_speed = parse_maxspeed(tags.get("maxspeed")) is None
         if exp_b is None or rel_dir is not None or needs_speed:
-            cams_needing_way.add(nid)
+            cams_needing_neighbor_coords.add(nid)
 
-    log(f"Standalone cameras: {len(standalone_ids)} ({len(cams_needing_way)} need host way lookup)")
+    log(
+        f"Standalone cameras: {len(standalone_ids)} "
+        f"({len(cams_needing_neighbor_coords)} need bearing/speed, "
+        f"{len(cams_needing_way)} total nodes for host way/road lookup)"
+    )
 
-    way_info: dict[int, tuple[int | None, int | None, int, int | None]] = {}
+    way_info: dict[int, tuple[int | None, int | None, int, int | None, str | None]] = {}
     if cams_needing_way:
         # Pass 2 (C++, single-pass -R): extract ONLY road ways without nodes
         run_cmd([
@@ -635,14 +709,18 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
             "-o", str(ways_pbf),
         ])
 
-        log("Scanning filtered road ways for host way & neighbor nodes...")
+        log("Scanning filtered road ways for host way, road ref & neighbor nodes...")
         wl = WayNeighborLookupHandler(cams_needing_way)
         wl.apply_file(str(ways_pbf))
         way_info = wl.found
-        log(f"Matched host ways for {len(way_info)}/{len(cams_needing_way)} cameras")
+        log(f"Matched host ways for {len(way_info)}/{len(cams_needing_way)} lookup nodes")
 
         needed_node_ids: set[int] = set()
-        for prev_id, next_id, _, _ in way_info.values():
+        for nid in cams_needing_neighbor_coords:
+            info = way_info.get(nid)
+            if not info:
+                continue
+            prev_id, next_id, _, _, _ = info
             if prev_id is not None and prev_id not in h.node_coords:
                 needed_node_ids.add(prev_id)
             if next_id is not None and next_id not in h.node_coords:
@@ -663,6 +741,14 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
             nr.apply_file(str(needed_pbf))
             log(f"Resolved coordinates for {len(needed_node_ids)} neighbor nodes")
 
+    # Fill missing road refs on enforcement-relation fixed cameras
+    for fixed_item, nids in rel_fixed_lookup_nodes:
+        for cand_nid in nids:
+            info = way_info.get(cand_nid)
+            if info and info[4]:
+                fixed_item["road"] = info[4]
+                break
+
     for nid in standalone_ids:
         coord = h.node_coords.get(nid)
         if not coord:
@@ -681,12 +767,15 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
 
         bearing: int | None = exp_b
         bidir = exp_bidir
+        road: str | None = normalize_way_ref(tags.get("ref"))
 
         info = way_info.get(nid)
         if info:
-            prev_id, next_id, ow, way_speed = info
+            prev_id, next_id, ow, way_speed, way_ref = info
             if speed is None:
                 speed = way_speed
+            if road is None:
+                road = way_ref
 
             if bearing is None:
                 prev_c = h.node_coords.get(prev_id) if prev_id is not None else None
@@ -719,21 +808,27 @@ def extract_osm_spain(raw_pbf: Path) -> tuple[list[dict[str, Any]], list[dict[st
         if bearing is None:
             bidir = True
 
-        fixed.append(
-            {
-                "id": f"osm_n_{nid}",
-                "lat": round(lat, 6),
-                "lon": round(lon, 6),
-                "kind": kind,
-                "maxSpeed": speed,
-                "bearing": bearing,
-                "bidir": bidir,
-            }
-        )
+        fixed_item = {
+            "id": f"osm_n_{nid}",
+            "lat": round(lat, 6),
+            "lon": round(lon, 6),
+            "kind": kind,
+            "maxSpeed": speed,
+            "bearing": bearing,
+            "bidir": bidir,
+        }
+        if road:
+            fixed_item["road"] = road
+        fixed.append(fixed_item)
 
     fixed.sort(key=lambda item: item["id"])
     sections.sort(key=lambda item: item["id"])
-    log(f"OSM Spain extracted: {len(fixed)} fixed, {len(sections)} sections")
+    fixed_with_road = sum(1 for item in fixed if item.get("road"))
+    sections_with_road = sum(1 for item in sections if item.get("road"))
+    log(
+        f"OSM Spain extracted: {len(fixed)} fixed ({fixed_with_road} with road), "
+        f"{len(sections)} sections ({sections_with_road} with road)"
+    )
     return fixed, sections
 
 
